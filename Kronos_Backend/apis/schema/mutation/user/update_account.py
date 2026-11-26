@@ -19,9 +19,13 @@ class UpdateAccount(graphene.Mutation):
         label = graphene.String()
         meta_account_id = graphene.String()
         meta_api_token = graphene.String()
+        # False = no new trades on this account (engine + copy-trader); open
+        # trades are still managed and closed. True = trading again.
+        is_active = graphene.Boolean()
 
     @user_authenticate
-    def mutate(self, info, id, label=None, meta_account_id=None, meta_api_token=None):
+    def mutate(self, info, id, label=None, meta_account_id=None, meta_api_token=None,
+               is_active=None):
         try:
             if info.context.user.is_superuser:
                 broker = UserBroker.objects.get(id=id)
@@ -34,6 +38,8 @@ class UpdateAccount(graphene.Mutation):
             broker.label = label
         if meta_account_id is not None:
             broker.meta_account_id = meta_account_id
+        if is_active is not None:
+            broker.is_active = is_active
         if meta_api_token:
             try:
                 broker.meta_api_token_enc = encrypt_token(meta_api_token)

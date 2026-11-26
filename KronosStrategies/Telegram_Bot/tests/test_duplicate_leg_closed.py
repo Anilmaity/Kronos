@@ -70,3 +70,30 @@ def test_single_position_untouched(monkeypatch):
     broker = _FakeBroker([_pos("121973673")])
     _run(monkeypatch, broker)
     assert broker.closed == []
+
+
+def test_dead_env_account_does_not_freeze_the_others(monkeypatch):
+    # Nov 2026: a dead META_ACCOUNT_ID aborted every reconcile cycle. Now its own
+    # slices are left untouched and the other accounts still reconcile.
+    class _Dead(_FakeBroker):
+        def get_open_positions(self, symbol=None):
+            return None
+
+    added = _FakeBroker([_pos("121973848"), _pos("121973673")])
+    monkeypatch.setattr(lt, "ACCOUNTS", [
+        {"label": "env", "client": _Dead([]), "risk_usd": 100.0, "apis": None, "source": "env"},
+        {"label": "primary", "client": added, "risk_usd": 100.0, "apis": None, "source": "db"}])
+    monkeypatch.setattr(lt, "ACCOUNTS_BY_LABEL", {"primary": added})
+    monkeypatch.setattr(lt, "APIS_BY_LABEL", {})
+    monkeypatch.setattr(lt, "db", types.SimpleNamespace(record_fill=lambda *a, **k: None))
+    sig = {"orders": [{"tp_index": 5, "tp": 4135.0, "sl": 4116.0, "entry": 4125.5,
+                       "volume": 0.04, "ticket_id": "121973673", "kind": "market",
+                       "account": "primary", "broker_state": "filled", "observed": True}]}
+
+    async def _go():
+        lt.r, _ = await make_store(None)
+        await lt.r.set(f"{lt.REDIS_PREFIX}:signal:7736", json.dumps(sig))
+        await lt.r.sadd(f"{lt.REDIS_PREFIX}:open", "7736")
+        await lt.reconcile_broker()
+    asyncio.run(_go())
+    assert added.closed == ["121973848"]          # the reachable account was reconciled

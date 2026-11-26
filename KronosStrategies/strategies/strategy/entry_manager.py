@@ -18,7 +18,7 @@ from sqlalchemy import func
 from shared.models import (
     Session,
     Position, Order, Trigger,
-    UserStrategy, Strategy, CurrencyPair,
+    UserStrategy, UserBroker, Strategy, CurrencyPair,
     StrategySignal, ManagedStrategy, ManagerConfig,
 )
 from shared.metaapi_client import client_for_broker
@@ -539,10 +539,15 @@ def _get_context(symbol: str = SYMBOL, variation: str | None = None,
         us = (
             sess.query(UserStrategy)
             .filter_by(strategy_id=strategy.id, is_active=True, deployed=True)
+            # A disabled account (UserBroker.is_active=False, the Accounts page
+            # switch) takes no new entries; position_monitor still exits its trades.
+            .outerjoin(UserBroker, UserBroker.id == UserStrategy.user_broker_id)
+            .filter(UserBroker.is_active.isnot(False))
             .first()
         )
         if not us:
-            log.warning("[CTX] No deployed UserStrategy for strategy '%s'", strategy.name)
+            log.warning("[CTX] No deployed UserStrategy on an enabled account for "
+                        "strategy '%s'", strategy.name)
             return None
 
         qty = float(strategy.entry_quantity) * int(us.multiplyer)
@@ -657,6 +662,28 @@ def _open_position_count(user_strategy_id: uuid.UUID, sess=None) -> int:
 # ──────────────────────────────────────────────────────────────────────────────
 # Entry placement
 # ──────────────────────────────────────────────────────────────────────────────
+
+# Consecutive broker rejections in this runner (each strategy runs in its own
+# process). S101 was rejected 63 times in a row over four days (Nov 2026) and
+# nobody was told: the 3rd rejection in a row now raises an alert, and the first
+# order that lands afterwards says so.
+BROKER_FAIL_ALERT_AT = 3
+_broker_fails = 0
+
+
+def _note_broker_result(ok: bool, who: str, detail: str = "") -> None:
+    global _broker_fails
+    if ok:
+        if _broker_fails >= BROKER_FAIL_ALERT_AT:
+            obs.alert(f"{who}: orders reach the broker again after {_broker_fails} rejections",
+                      "INFO")
+        _broker_fails = 0
+        return
+    _broker_fails += 1
+    if _broker_fails == BROKER_FAIL_ALERT_AT:
+        obs.alert(f"{who}: {_broker_fails} broker orders in a row rejected, last: {detail}"[:500],
+                  "ERROR")
+
 
 def place_entry(signal: EntrySignal, symbol: str = SYMBOL, variation: str | None = None,
                 max_concurrent: int = 1) -> bool:
@@ -828,13 +855,16 @@ def place_entry(signal: EntrySignal, symbol: str = SYMBOL, variation: str | None
                 take_profit=signal.take_profit,
                 entry_price=signal.entry_price,
             )
+        who = variation or os.getenv("RESEARCH_STRATEGY") or "engine"
         if not broker_position_id:
             detail = getattr(_client, "_last_order_error", None) or "unknown"
             _update_signal_status(
                 signal_log_id, "REJECTED",
                 rejection_reason=f"metaapi_rejection: {detail}"[:500])
             log.warning("[ENTRY] MetaAPI rejected order (%s) — skipping DB write", detail)
+            _note_broker_result(False, who, detail)
             return False
+        _note_broker_result(True, who)
 
         # ── Book at BROKER TRUTH (2026-07-07): fetch the real fill immediately
         # (market fills land <1s). Falls back to the signal price on dry-run /

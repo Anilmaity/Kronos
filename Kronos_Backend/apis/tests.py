@@ -627,6 +627,20 @@ class UpdateAccountTests(TestCase):
         self.assertEqual(b.meta_api_token_last4, "1111")
         self.assertEqual(decrypt_token(b.meta_api_token_enc), "tok-NEW1111")
 
+    def test_disable_then_enable(self):
+        from apis.schema.mutation.user.update_account import UpdateAccount
+        user = _mk_user_strategy().user_broker.user
+        b = self._make(user)
+        UpdateAccount.mutate(None, self._info(user), id=str(b.id), is_active=False)
+        b.refresh_from_db()
+        self.assertFalse(b.is_active)
+        UpdateAccount.mutate(None, self._info(user), id=str(b.id), label="x")  # omitted = unchanged
+        b.refresh_from_db()
+        self.assertFalse(b.is_active)
+        UpdateAccount.mutate(None, self._info(user), id=str(b.id), is_active=True)
+        b.refresh_from_db()
+        self.assertTrue(b.is_active)
+
     def test_other_users_account_not_found(self):
         from apis.schema.mutation.user.update_account import UpdateAccount
         owner = _mk_user_strategy().user_broker.user

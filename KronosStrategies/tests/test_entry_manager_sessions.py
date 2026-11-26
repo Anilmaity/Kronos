@@ -376,3 +376,41 @@ def test_dup_sql_filter_passes_session_through(memdb, monkeypatch):
         assert opened["n"] == 0, "helper must reuse the passed session"
     finally:
         shared.close()
+
+
+# ---------------------------------------------------------------------------
+# broker-rejection streak alert (Nov 2026: S101 rejected 63x in a row, unseen)
+# ---------------------------------------------------------------------------
+def test_third_rejection_in_a_row_alerts_and_recovery_is_announced(memdb, monkeypatch):
+    _seed_context(memdb.Session)
+    fake = _pass_the_gates(monkeypatch)
+    alerts = []
+    monkeypatch.setattr(em.obs, "alert", lambda msg, level="WARN": alerts.append((level, msg)))
+    monkeypatch.setattr(em, "_broker_fails", 0)
+    fake.place_market_order = lambda **kw: None
+    fake._last_order_error = "no broker ack after 1 attempt(s) (HTTP 504)"
+
+    for _ in range(4):
+        assert em.place_entry(_open_signal(), symbol=SYMBOL, max_concurrent=5) is False
+    assert [lvl for lvl, _ in alerts] == ["ERROR"]            # once, on the 3rd
+    assert "3 broker orders in a row rejected" in alerts[0][1] and "HTTP 504" in alerts[0][1]
+
+    fake.place_market_order = lambda **kw: "POS-OK"
+    assert em.place_entry(_open_signal(), symbol=SYMBOL, max_concurrent=5) is True
+    assert alerts[-1][0] == "INFO" and "after 4 rejections" in alerts[-1][1]
+    assert em._broker_fails == 0
+
+
+# ---------------------------------------------------------------------------
+# disabled account (UserBroker.is_active=False) takes no new entries
+# ---------------------------------------------------------------------------
+def test_disabled_account_takes_no_entry(memdb, monkeypatch):
+    ctx = _seed_context(memdb.Session)
+    s = memdb.Session()
+    s.add(em.UserBroker(id=ctx.user_broker_id, is_active=False, user_id=uuid.uuid4()))
+    s.commit()
+    assert em._get_context(SYMBOL, sess=s) is None
+    s.query(em.UserBroker).filter_by(id=ctx.user_broker_id).update({"is_active": True})
+    s.commit()
+    assert em._get_context(SYMBOL, sess=s)["user_broker_id"] == ctx.user_broker_id
+    s.close()

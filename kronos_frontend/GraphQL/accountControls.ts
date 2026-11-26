@@ -50,6 +50,20 @@ export const UPDATE_ACCOUNT = gql`
   }
 `;
 
+// Enable / disable an account. Disabled = no new trades on it (engine + copy-trader);
+// its open trades are still managed and closed.
+export const SET_ACCOUNT_ACTIVE = gql`
+  mutation SetAccountActive($id: String!, $isActive: Boolean!) {
+    UpdateAccount(id: $id, isActive: $isActive) {
+      Response
+      UserBroker {
+        id
+        isActive
+      }
+    }
+  }
+`;
+
 // Delete an account (user-scoped on the backend).
 export const DELETE_USER_BROKER = gql`
   mutation DeleteUserBroker($brokerId: String!) {

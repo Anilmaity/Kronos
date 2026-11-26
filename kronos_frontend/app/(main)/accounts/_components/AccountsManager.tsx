@@ -12,6 +12,7 @@ import {
   UPDATE_ACCOUNT,
   DELETE_USER_BROKER,
   GET_ACCOUNTS,
+  SET_ACCOUNT_ACTIVE,
 } from "@/GraphQL/accountControls";
 import { panelStyle, soft, fieldStyle } from "@/lib/tvStyles";
 
@@ -105,6 +106,38 @@ const AccountsManager: React.FC = () => {
     setEditing(true);
   };
 
+  // Disabled = no new trades on the account; open trades are still managed.
+  // Disabling is the safe direction (no prompt); enabling resumes trading.
+  const [toggling, setToggling] = useState<string | null>(null);
+  const handleToggle = (a: Account) => {
+    const enable = !a.isActive;
+    if (
+      enable &&
+      typeof window !== "undefined" &&
+      !window.confirm(`Enable ${a.label || a.metaAccountId}? Strategies deployed on it will place new trades again.`)
+    ) {
+      return;
+    }
+    setToggling(a.id);
+    client
+      .mutate({
+        mutation: SET_ACCOUNT_ACTIVE,
+        variables: { id: a.id, isActive: enable },
+        fetchPolicy: "no-cache",
+      })
+      .then((res) => {
+        const r = res.data.UpdateAccount.Response;
+        if (r === "Success") {
+          toast.success(enable ? "Account enabled" : "Account disabled: no new trades");
+          load();
+        } else {
+          toast.error(r);
+        }
+      })
+      .catch((err) => middleware(err))
+      .finally(() => setToggling(null));
+  };
+
   const handleDelete = (id: string) => {
     if (
       typeof window !== "undefined" &&
@@ -188,7 +221,14 @@ const AccountsManager: React.FC = () => {
             style={panelStyle}
           >
             <div className="flex flex-col">
-              <span className="font-semibold">{a.label || "(no label)"}</span>
+              <span className="font-semibold">
+                {a.label || "(no label)"}
+                {!a.isActive && (
+                  <span className="ml-2 text-xs font-normal" style={{ color: "var(--tv-down, #f23645)" }}>
+                    Disabled · no new trades
+                  </span>
+                )}
+              </span>
               <span className="text-sm" style={soft}>
                 {a.metaAccountId}
               </span>
@@ -203,6 +243,14 @@ const AccountsManager: React.FC = () => {
                 onClick={() => router.push(`/accounts/${a.id}`)}
               >
                 View analytics
+              </button>
+              <button
+                type="button"
+                className="tv-chip"
+                disabled={toggling === a.id}
+                onClick={() => handleToggle(a)}
+              >
+                {a.isActive ? "Disable" : "Enable"}
               </button>
               <button
                 type="button"

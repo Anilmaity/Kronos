@@ -21,7 +21,7 @@ import {
 import { client } from "@/lib/apollo";
 import { space, useTheme } from "@/lib/theme";
 import { errorMessage, toast } from "@/lib/toast";
-import { DELETE_USER_BROKER, GET_ACCOUNTS, type Account } from "@/graphql/accounts";
+import { DELETE_USER_BROKER, GET_ACCOUNTS, SET_ACCOUNT_ACTIVE, type Account } from "@/graphql/accounts";
 import { AccountFormSheet } from "@/features/accounts/AccountFormSheet";
 import { tokenLabel } from "@/features/accounts/format";
 
@@ -38,6 +38,8 @@ export default function AccountsScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [form, setForm] = useState<Account | "new" | null>(null);
   const [toDelete, setToDelete] = useState<Account | null>(null);
+  const [toEnable, setToEnable] = useState<Account | null>(null);
+  const [toggling, setToggling] = useState<string | null>(null);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -58,6 +60,23 @@ export default function AccountsScreen() {
     load();
   };
 
+  // Disabled = no new trades on the account (engine + copy-trader); open trades are still managed.
+  // Disabling is the safe direction and runs at once; enabling resumes trading, so it is confirmed.
+  const setActive = async (a: Account, isActive: boolean) => {
+    setToggling(a.id);
+    try {
+      const res = await client.mutate({ mutation: SET_ACCOUNT_ACTIVE, variables: { id: a.id, isActive }, fetchPolicy: "no-cache" });
+      const r = res.data?.UpdateAccount?.Response;
+      if (r === "Success") toast.success(isActive ? "Account enabled" : "Account disabled: no new trades");
+      else toast.error(r ?? "Update failed");
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setToggling(null);
+      load();
+    }
+  };
+
   let body: React.ReactNode;
   if (accounts === null) body = error ? <ErrorState message={error} onRetry={load} /> : <LoadingCards count={3} />;
   else if (accounts.length === 0)
@@ -74,7 +93,7 @@ export default function AccountsScreen() {
           <T v="heading" style={{ flex: 1 }} numberOfLines={1}>
             {a.label || "(no label)"}
           </T>
-          {a.isActive === false ? <Badge label="archived" tone="down" /> : null}
+          {a.isActive === false ? <Badge label="disabled" tone="down" /> : null}
           <Feather name="chevron-right" size={18} color={c.text3} />
         </Row>
         {/* Not selectable: on Android selectable text swallows the card's tap. */}
@@ -95,6 +114,14 @@ export default function AccountsScreen() {
             title="Analytics"
             onPress={() => router.push({ pathname: "/accounts/[id]", params: { id: a.id } })}
           />
+          <Button
+            small
+            variant="secondary"
+            icon={a.isActive === false ? "play" : "pause"}
+            title={a.isActive === false ? "Enable" : "Disable"}
+            loading={toggling === a.id}
+            onPress={() => (a.isActive === false ? setToEnable(a) : setActive(a, false))}
+          />
           <Button small variant="secondary" icon="edit-2" title="Edit" onPress={() => setForm(a)} />
           <Button small variant="ghost" icon="trash-2" title="Delete" onPress={() => setToDelete(a)} style={{ marginLeft: "auto" }} />
         </Row>
@@ -110,6 +137,25 @@ export default function AccountsScreen() {
         {body}
       </Screen>
       <AccountFormSheet target={form} onClose={() => setForm(null)} onSaved={load} />
+      <ConfirmSheet
+        visible={toEnable !== null}
+        onClose={() => setToEnable(null)}
+        title="Enable account?"
+        confirmLabel="Enable account"
+        onConfirm={async () => {
+          if (toEnable) await setActive(toEnable, true);
+        }}
+        message={
+          toEnable ? (
+            <T tone="secondary">
+              Enable <T style={{ fontWeight: "700" }}>{toEnable.label || "(no label)"}</T> ({toEnable.metaAccountId})? Strategies deployed on
+              it will place new trades again.
+            </T>
+          ) : (
+            ""
+          )
+        }
+      />
       <ConfirmSheet
         visible={toDelete !== null}
         onClose={() => setToDelete(null)}

@@ -104,16 +104,29 @@ def test_unreachable_added_account_does_not_block_classification(monkeypatch):
     assert ok is True and b["healthy"] is False
 
 
-def test_unreachable_env_account_still_fails_safe(monkeypatch):
+def _store(signal):
+    class _Store:
+        async def get(self, k):
+            return signal
+    return _Store()
+
+
+def test_unreachable_env_account_fails_safe_when_it_holds_a_slice(monkeypatch):
     primary = _client("primary")
     primary.get_open_positions = lambda symbol: None
     monkeypatch.setattr(lt, "ACCOUNTS", [_acc("primary", primary)])
-
-    class _Store:
-        async def get(self, k):
-            return None
-    monkeypatch.setattr(lt, "r", _Store())
+    monkeypatch.setattr(lt, "r", _store('{"orders": [{"account": "primary", "tp_index": 1}]}'))
     assert asyncio.run(lt._classify_open_signals(["42"]))[2] is False
+
+
+def test_dead_env_account_with_nothing_open_does_not_block(monkeypatch):
+    # A dead META_ACCOUNT_ID (Nov 2026) must not stop the dashboard accounts.
+    primary = _client("primary")
+    primary.get_open_positions = lambda symbol: None
+    monkeypatch.setattr(lt, "ACCOUNTS", [_acc("primary", primary),
+                                         _acc("us-1", _client("added"), source="db")])
+    monkeypatch.setattr(lt, "r", _store('{"orders": [{"account": "us-1", "tp_index": 1}]}'))
+    assert asyncio.run(lt._classify_open_signals(["42"]))[2] is True
 
 
 def _row(us_id, *, strategy, lot=None, entries=True, meta="acct-new", token_enc=""):

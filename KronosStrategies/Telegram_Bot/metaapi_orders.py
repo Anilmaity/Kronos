@@ -110,6 +110,21 @@ def _request(method: str, url: str, *, retry_uncertain: bool = True, **kwargs) -
     raise last_exc if last_exc else RuntimeError("retry loop exhausted")
 
 
+# MetaAPI answers 404 NotFoundError for an account that is undeployed or deleted,
+# and after enough of those it throttles EVERY account of that MetaAPI user with
+# 429 "too many unexisting or undeployed trading accounts" (live 2026-11-12..20:
+# four undeployed accounts polled every 2-5s by both bots locked the healthy ones
+# out too). So an account that answers "not found" is left alone — 60s, doubling
+# up to 15 min — and every call meanwhile fails fast without reaching MetaAPI.
+# Keyed by account id, so a client rebuilt for the same account inherits it.
+_GONE_MIN_SEC, _GONE_MAX_SEC = 60.0, 900.0
+_gone: dict[str, tuple[float, float]] = {}   # account id -> (paused until, pause length)
+
+
+class AccountGone(Exception):
+    """The account answered 'not found' recently; calls to it are paused."""
+
+
 _SYMBOL_MAP = {"XAUUSD": "XAUUSD", "XAU_USD": "XAUUSD"}
 
 # Broker "stops level" — the minimum distance SL/TP may sit from the reference
@@ -202,6 +217,7 @@ class MetaApiClient:
         self._spec_cache: dict[str, dict] = {}
         self._tl = threading.local()       # per-thread last error (legs run in parallel)
         self.account_error = ""            # summary of the last submit_signal_orders failure
+        self._hooks = {"response": self._watch}   # on every account call (see _gone)
 
     @property
     def account(self) -> str:
@@ -219,7 +235,26 @@ class MetaApiClient:
     def _headers(self) -> dict:
         return {"auth-token": self._token, "Content-Type": "application/json"}
 
+    def _watch(self, resp, *args, **kwargs):
+        """requests response hook: pause the account when MetaAPI says it does
+        not exist (the 404 body names the account id), clear on any success."""
+        if resp.status_code == 404 and self._account and self._account in resp.text:
+            now = time.monotonic()
+            until, pause = _gone.get(self._account, (0.0, 0.0))
+            if now >= until:                       # not already paused by a parallel call
+                pause = min(max(pause * 2, _GONE_MIN_SEC), _GONE_MAX_SEC)
+                _gone[self._account] = (now + pause, pause)
+                log.warning("[MetaAPI:%s] account %s not found on MetaAPI (undeployed or "
+                            "deleted?) — no calls to it for %ds", self.label, self._account, pause)
+        elif resp.ok:
+            _gone.pop(self._account, None)
+        return resp
+
     def _resolve_trading_url(self) -> str:
+        until = _gone.get(self._account, (0.0, 0.0))[0]
+        if time.monotonic() < until:
+            raise AccountGone(f"MetaAPI account {self._account} not found (undeployed?) — "
+                              f"retrying in {until - time.monotonic():.0f}s")
         # Only a looked-up region is kept. A failed lookup uses new-york for now
         # and retries after REGION_RETRY_SEC — caching the fallback pinned a
         # london account to new-york until restart (GoatFunded, 2026-10-22).
@@ -256,7 +291,7 @@ class MetaApiClient:
             return None
         try:
             url = f"{self._resolve_trading_url()}/users/current/accounts/{self._account}/trade"
-            resp = _request("POST", url, retry_uncertain=False, headers=self._headers(),
+            resp = _request("POST", url, retry_uncertain=False, headers=self._headers(), hooks=self._hooks,
                             json=payload, timeout=_TIMEOUT)
             resp.raise_for_status()
             data = resp.json()
@@ -292,7 +327,7 @@ class MetaApiClient:
         try:
             url = (f"{self._resolve_trading_url()}/users/current/accounts/{self._account}"
                    f"/symbols/{broker}/current-price")
-            resp = _request("GET", url, headers=self._headers(), timeout=_TIMEOUT)
+            resp = _request("GET", url, headers=self._headers(), hooks=self._hooks, timeout=_TIMEOUT)
             resp.raise_for_status()
             d = resp.json()
             return {"bid": float(d["bid"]), "ask": float(d["ask"])}
@@ -317,7 +352,7 @@ class MetaApiClient:
         try:
             url = (f"{self._resolve_trading_url()}/users/current/accounts/{self._account}"
                    f"/symbols/{broker_symbol}/specification")
-            resp = _request("GET", url, headers=self._headers(), timeout=_TIMEOUT)
+            resp = _request("GET", url, headers=self._headers(), hooks=self._hooks, timeout=_TIMEOUT)
             resp.raise_for_status()
             data = resp.json()
             tick_size = float(data.get("tickSize", 0.01))
@@ -429,7 +464,7 @@ class MetaApiClient:
         broker = _SYMBOL_MAP.get(symbol, symbol) if symbol else None
         try:
             url = f"{self._resolve_trading_url()}/users/current/accounts/{self._account}/positions"
-            resp = _request("GET", url, headers=self._headers(), timeout=_TIMEOUT)
+            resp = _request("GET", url, headers=self._headers(), hooks=self._hooks, timeout=_TIMEOUT)
             resp.raise_for_status()
             data = resp.json()
             if not isinstance(data, list):
@@ -437,6 +472,8 @@ class MetaApiClient:
             if broker:
                 data = [p for p in data if p.get("symbol") == broker]
             return data
+        except AccountGone:
+            return None                    # paused: logged once when it was paused
         except Exception:
             log.exception("[MetaAPI:%s] positions fetch failed", self.label)
             return None
@@ -456,7 +493,7 @@ class MetaApiClient:
         broker = _SYMBOL_MAP.get(symbol, symbol) if symbol else None
         try:
             url = f"{self._resolve_trading_url()}/users/current/accounts/{self._account}/orders"
-            resp = _request("GET", url, headers=self._headers(), timeout=_TIMEOUT)
+            resp = _request("GET", url, headers=self._headers(), hooks=self._hooks, timeout=_TIMEOUT)
             resp.raise_for_status()
             data = resp.json()
             if not isinstance(data, list):
@@ -464,6 +501,8 @@ class MetaApiClient:
             if broker:
                 data = [o for o in data if o.get("symbol") == broker]
             return data
+        except AccountGone:
+            return None                    # paused: logged once when it was paused
         except Exception:
             log.exception("[MetaAPI:%s] orders fetch failed", self.label)
             return None
@@ -489,7 +528,7 @@ class MetaApiClient:
         try:
             url = (f"{self._resolve_trading_url()}/users/current/accounts/{self._account}"
                    f"/history-deals/position/{position_id}")
-            resp = _request("GET", url, headers=self._headers(), timeout=_TIMEOUT)
+            resp = _request("GET", url, headers=self._headers(), hooks=self._hooks, timeout=_TIMEOUT)
             resp.raise_for_status()
             deals = resp.json()
             if not isinstance(deals, list) or not deals:
@@ -522,7 +561,7 @@ class MetaApiClient:
         try:
             url = (f"{self._resolve_trading_url()}/users/current/accounts/{self._account}"
                    f"/account-information")
-            resp = requests.get(url, headers=self._headers(), timeout=5)
+            resp = requests.get(url, headers=self._headers(), hooks=self._hooks, timeout=5)
             resp.raise_for_status()
             d = resp.json()
             if d.get("equity") is None:
@@ -548,7 +587,7 @@ class MetaApiClient:
         try:
             url = (f"{self._resolve_trading_url()}/users/current/accounts/{self._account}"
                    f"/server-time")
-            resp = requests.get(url, headers=self._headers(), timeout=5)
+            resp = requests.get(url, headers=self._headers(), hooks=self._hooks, timeout=5)
             resp.raise_for_status()
             raw = str(resp.json().get("brokerTime") or "")
             return datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S") if raw else None

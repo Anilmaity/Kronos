@@ -862,6 +862,9 @@ async def place_order(msg_id: int, sig: dict, accounts: list[dict] | None = None
         if not submitted:
             log.warning("[%s:%s] no orders submitted for this account: %s", msg_id, label,
                         getattr(client, "account_error", "") or "unknown")
+        asyncio.get_running_loop().run_in_executor(
+            None, _note_submit, label, bool(submitted),
+            getattr(client, "account_error", "") or "unknown")
         acc_errors[label] = getattr(client, "account_error", "") or ""
         acct_vol = (round(sum(float(o["volume"]) for o in submitted), 2)
                     if submitted else total_vol)
@@ -1421,13 +1424,13 @@ async def reconcile_broker() -> None:
     for acc, (positions, orders) in zip(accs, fetched):
         client, label = acc["client"], acc["label"]
         if positions is None or orders is None:
+            # Its slices stay untouched (no maps) and the other accounts reconcile
+            # normally. An env account used to abort the whole cycle instead, so a
+            # dead META_ACCOUNT_ID froze every account's reconcile (Nov 2026).
             if acc.get("source") == "db":
-                # Its slices stay untouched (no maps) and it takes no new entries
-                # until it answers again; the other accounts reconcile normally.
-                acc["healthy"] = False
-                log.warning("[%s] broker query failed — skipping this account this cycle", label)
-                continue
-            return False  # could not verify a broker — skip this cycle, fail safe
+                acc["healthy"] = False  # no new entries until it answers again
+            log.warning("[%s] broker query failed — skipping this account this cycle", label)
+            continue
         acc["healthy"] = True
         pos_by_tag, ord_by_tag = {}, {}
         for p in positions:
@@ -1633,6 +1636,49 @@ async def _position_poller() -> None:
             log.exception(f"position poller error: {e}")
 
 
+# Operator alert when an account keeps failing to take a signal (VIP signal 11141
+# on 2026-11-19 placed 0/5 legs on Winprofx and nobody was told). Same Telegram
+# bot settings as the engine's shared/obs.alert: ALERT_TELEGRAM_BOT_TOKEN +
+# ALERT_TELEGRAM_CHAT_ID; without them the alert is only logged.
+SUBMIT_FAIL_ALERT_AT = 2
+_submit_fails: dict[str, int] = {}     # account label -> signals in a row with no order
+
+
+def _alert(text: str) -> None:
+    log.error("ALERT %s", text)
+    token = os.getenv("ALERT_TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.getenv("ALERT_TELEGRAM_CHAT_ID", "").strip()
+    if token and chat:
+        try:
+            mx.requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                             json={"chat_id": chat, "text": f"ALERT {text}"}, timeout=2)
+        except Exception:
+            pass                        # alerting must never break trading
+
+
+def _note_submit(label: str, ok: bool, why: str = "") -> None:
+    """Count signals in a row an account took no order on; alert at the 2nd, and
+    when it takes orders again. Blocking (Telegram POST): run in an executor."""
+    n = _submit_fails.pop(label, 0) if ok else _submit_fails.get(label, 0) + 1
+    if ok:
+        if n >= SUBMIT_FAIL_ALERT_AT:
+            _alert(f"{CHANNEL} [{label}]: orders placed again after {n} failed signals")
+        return
+    _submit_fails[label] = n
+    if n == SUBMIT_FAIL_ALERT_AT:
+        _alert(f"{CHANNEL} [{label}]: {n} signals in a row placed no order, last: {why}"[:500])
+
+
+async def _holds_open_slices(open_ids, label: str) -> bool:
+    """True when any open signal has a slice on account `label`."""
+    for sid in open_ids:
+        raw = await r.get(f"{REDIS_PREFIX}:signal:{sid}")
+        if raw and any(o.get("account", "primary") == label
+                       for o in json.loads(raw).get("orders", [])):
+            return True
+    return False
+
+
 async def _classify_open_signals(open_ids) -> tuple[list[str], list[str], bool]:
     """Split currently-open signals into (live, unfilled) by broker truth.
 
@@ -1662,7 +1708,9 @@ async def _classify_open_signals(open_ids) -> tuple[list[str], list[str], bool]:
                 log.warning("[%s] broker query failed — not trading this account this signal",
                             acc["label"])
                 continue
-            return [], [], False  # could not verify an account — caller must not cancel
+            if await _holds_open_slices(open_ids, acc["label"]):
+                return [], [], False  # could not verify an account — caller must not cancel
+            continue  # env account with nothing open on it (e.g. a dead META_ACCOUNT_ID)
         all_positions.extend(positions)
     live, unfilled = [], []
     for sid in open_ids:
