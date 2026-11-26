@@ -7,6 +7,10 @@ export const STORAGE_KEYS = {
   token: "token",
   userEmail: "userEmail",
   password: "password",
+  // "Stay signed in on this device": set to "1" when the user opts in on the
+  // login form. Gates whether the stored password is used to renew an expired
+  // token silently (see GraphQL/reauth.ts). Off by default.
+  keepSignedIn: "keepSignedIn",
   otpSent: "otpSent",
   otpTimestamp: "otpTimestamp",
   isSuperuser: "isSuperuser",

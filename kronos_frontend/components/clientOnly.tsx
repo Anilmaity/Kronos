@@ -7,6 +7,7 @@ import { client } from "@/GraphQL/client";
 import { gql } from "@apollo/client";
 import { toast } from "sonner";
 import { STORAGE_KEYS } from "@/lib/storage";
+import { reauth, canReauth } from "@/GraphQL/reauth";
 
 interface ClientOnlyProps {
   children: React.ReactNode;
@@ -47,12 +48,18 @@ const ClientOnly: React.FC<ClientOnlyProps> = ({ children }) => {
   }
 
   useEffect(() => {
-    if (
-      localStorage.getItem(STORAGE_KEYS.token) === null ||
-      localStorage.getItem(STORAGE_KEYS.userEmail) === null
-    ) {
-      router.push("/login");
+    const signedIn =
+      localStorage.getItem(STORAGE_KEYS.token) !== null &&
+      localStorage.getItem(STORAGE_KEYS.userEmail) !== null;
+    if (signedIn) return;
+    // Token gone but "stay signed in" is on → renew silently, redirect only if
+    // that fails. A verify-expired token (token present) is handled by the
+    // Apollo error link instead.
+    if (canReauth()) {
+      reauth().then((ok) => (ok ? router.refresh() : router.push("/login")));
+      return;
     }
+    router.push("/login");
   }, [router]);
 
   useEffect(() => {
