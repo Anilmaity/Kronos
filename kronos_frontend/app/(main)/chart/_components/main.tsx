@@ -9,17 +9,100 @@ import {
   IChartApi,
   ISeriesApi,
   ISeriesMarkersPluginApi,
+  IPrimitivePaneView,
+  IPrimitivePaneRenderer,
+  ISeriesPrimitive,
+  SeriesAttachedParameter,
   SeriesMarker,
   Time,
   UTCTimestamp,
 } from "lightweight-charts";
 import { gql } from "@apollo/client";
+import { useTheme } from "next-themes";
 import { client } from "@/GraphQL/client";
 import { toast } from "sonner";
-import { Maximize2, Minimize2 } from "lucide-react";
+import { Maximize2, Minimize2, Play, Pause, SkipForward, X } from "lucide-react";
 
 import { zigzag, swingLabels, hhLlPath, type SwingLabel } from "@/utils/zigzag";
 import { mergeLatest, prependOlder } from "@/utils/candles";
+import {
+  SPEEDS,
+  speedToMs,
+  nearestBarIndex,
+  stepForward,
+  atEnd,
+  visibleSlice,
+  type Speed,
+} from "@/utils/replay";
+
+// Red replay cursor — the tv-down red, clearly visible on both the light (#FAFAFC) and the
+// dark (#12151F) canvas.
+const REPLAY_LINE = "#F23645";
+
+// A lightweight-charts@5 series primitive that draws a single vertical line at the cursor
+// bar's time. Preferred over a marker: a full-height line reads unmistakably in both themes.
+class ReplayCursor implements ISeriesPrimitive<Time> {
+  private _time: UTCTimestamp | null = null;
+  private _chart: SeriesAttachedParameter<Time>["chart"] | null = null;
+  private _requestUpdate: (() => void) | null = null;
+  private _paneView: ReplayCursorPaneView;
+
+  constructor() {
+    this._paneView = new ReplayCursorPaneView(this);
+  }
+  attached(param: SeriesAttachedParameter<Time>): void {
+    this._chart = param.chart;
+    this._requestUpdate = param.requestUpdate;
+  }
+  detached(): void {
+    this._chart = null;
+    this._requestUpdate = null;
+  }
+  updateAllViews(): void {}
+  paneViews(): readonly IPrimitivePaneView[] {
+    return [this._paneView];
+  }
+  setCursor(time: UTCTimestamp | null): void {
+    this._time = time;
+    this._requestUpdate?.();
+  }
+  get time(): UTCTimestamp | null {
+    return this._time;
+  }
+  get chart() {
+    return this._chart;
+  }
+}
+
+class ReplayCursorPaneView implements IPrimitivePaneView {
+  constructor(private _source: ReplayCursor) {}
+  zOrder() {
+    return "top" as const;
+  }
+  renderer(): IPrimitivePaneRenderer | null {
+    const chart = this._source.chart;
+    const time = this._source.time;
+    if (!chart || time == null) return null;
+    const x = chart.timeScale().timeToCoordinate(time);
+    if (x == null) return null;
+    return {
+      draw(target) {
+        target.useBitmapCoordinateSpace((scope) => {
+          const ctx = scope.context;
+          const px = Math.round((x as number) * scope.horizontalPixelRatio);
+          ctx.save();
+          ctx.strokeStyle = REPLAY_LINE;
+          ctx.lineWidth = Math.max(1, Math.floor(2 * scope.horizontalPixelRatio));
+          ctx.beginPath();
+          ctx.moveTo(px, 0);
+          ctx.lineTo(px, scope.bitmapSize.height);
+          ctx.stroke();
+          ctx.restore();
+        });
+      },
+    };
+  }
+}
 
 interface CandleData {
   time: UTCTimestamp;
@@ -59,22 +142,21 @@ function stored<T extends string>(key: string, options: readonly T[], fallback: 
 // The chart canvas uses the operator's own chart style in every app theme — the same as
 // KronosStrategies/strategies/shared/db_utils.py::format_chart and ClaudeTradingRD/plot_xau.py:
 // green up / black down candles with black borders and wicks on #DBDBDB, no grid.
-const CHART_STYLE = {
-  bg: "#DBDBDB",
-  text: "#000000",
-  scaleBorder: "#B8B8B8",
-  up: "#089981",
-  down: "#000000",
-  zigzag: "#007AFF",
-  trend: "#FF9500",
-  muted: "#8E8E93",
-} as const;
+// Canvas follows the app theme (operator 2026-11-22, same as the mobile app): the page
+// background and the theme's text/borders (globals.css --tv-* tokens). Candles keep the
+// operator's style: green up, black down/borders/wicks; on dark, black becomes light grey.
+const BASE = { up: "#089981", zigzag: "#007AFF", trend: "#FF9500", muted: "#8E8E93" };
+const PALETTES = {
+  light: { ...BASE, bg: "#FAFAFC", text: "#4B4F58", scaleBorder: "rgba(18, 21, 31, 0.16)", down: "#000000", legendBg: "rgba(255,255,255,0.72)", legendBorder: "rgba(0,0,0,0.12)" },
+  dark: { ...BASE, bg: "#12151F", text: "#B4B8C2", scaleBorder: "rgba(255, 255, 255, 0.14)", down: "#D1D4DC", legendBg: "rgba(26,30,41,0.72)", legendBorder: "rgba(255,255,255,0.14)" },
+};
+type ChartPalette = (typeof PALETTES)["light"];
 
 // bullish structure in the up colour, bearish in the down colour, first high/low muted
-function labelColor(label: SwingLabel): string {
-  if (label === "HH" || label === "HL") return CHART_STYLE.up;
-  if (label === "LH" || label === "LL") return CHART_STYLE.down;
-  return CHART_STYLE.muted;
+function labelColor(label: SwingLabel, pal: ChartPalette): string {
+  if (label === "HH" || label === "HL") return pal.up;
+  if (label === "LH" || label === "LL") return pal.down;
+  return pal.muted;
 }
 
 const CANDLES_QUERY = gql`
@@ -103,6 +185,21 @@ const CandleChart = () => {
   const zigzagSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const trendSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const replayCursorRef = useRef<ReplayCursor | null>(null);
+
+  // Bar-replay: a cursor index into candlesRef. While active, the candle series, overlays and
+  // fit all use candles.slice(0, index+1); live polling pauses. Refs drive the stable callbacks;
+  // the state mirrors render the toolbar (ref-heavy pattern, matching the rest of this component).
+  const replayActiveRef = useRef(false);
+  const replayIndexRef = useRef(0);
+  const armingRef = useRef(false);
+  const onBarClickRef = useRef<(time: number) => void>(() => {});
+  const [arming, setArming] = useState(false);
+  const [replayActive, setReplayActive] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [atLiveEdge, setAtLiveEdge] = useState(false); // cursor on the newest loaded bar
+  const [speed, setSpeed] = useState<Speed>(1);
+  armingRef.current = arming;
 
   const [interval, setIntervalState] = useState<Interval>(() => {
     if (typeof window === "undefined") return "5m";
@@ -116,6 +213,10 @@ const CandleChart = () => {
   const [trendOpt, setTrendOpt] = useState<TrendOption>(() =>
     stored(TREND_KEY, TREND_OPTIONS, "On"),
   );
+  const { resolvedTheme } = useTheme();
+  const palRef = useRef<ChartPalette>(PALETTES.light);
+  palRef.current = PALETTES[resolvedTheme === "dark" ? "dark" : "light"];
+
   // ref so the polling fetch always draws with the current toggles
   const overlayRef = useRef({ zigzagOpt, trendOpt });
   overlayRef.current = { zigzagOpt, trendOpt };
@@ -126,7 +227,7 @@ const CandleChart = () => {
     const mk = markersRef.current;
     if (!zz || !tr || !mk) return;
     const { zigzagOpt: opt, trendOpt: trend } = overlayRef.current;
-    const bars = candlesRef.current;
+    const bars = visibleSlice(candlesRef.current, replayActiveRef.current, replayIndexRef.current);
     if (opt === "Off" || bars.length < 3) {
       zz.setData([]);
       tr.setData([]);
@@ -145,11 +246,103 @@ const CandleChart = () => {
       position: p.kind === "H" ? "aboveBar" : "belowBar",
       shape: "circle",
       size: 0.6,
-      color: labelColor(p.label),
+      color: labelColor(p.label, palRef.current),
       text: p.label,
     }));
     mk.setMarkers(markers);
   }, []);
+
+  // Reveal the bars up to the cursor on the candle series + overlays, and move the red line.
+  const renderReplay = useCallback(() => {
+    const slice = visibleSlice(candlesRef.current, true, replayIndexRef.current);
+    candleSeriesRef.current?.setData(slice);
+    drawStructure();
+    replayCursorRef.current?.setCursor(slice.length ? slice[slice.length - 1].time : null);
+    setAtLiveEdge(atEnd(replayIndexRef.current, candlesRef.current.length - 1));
+  }, [drawStructure]);
+
+  // Leave replay: restore the full series + overlays, drop the line, return to the live edge.
+  const exitReplay = useCallback(() => {
+    replayActiveRef.current = false;
+    replayIndexRef.current = 0;
+    setReplayActive(false);
+    setPlaying(false);
+    setArming(false);
+    setAtLiveEdge(false);
+    replayCursorRef.current?.setCursor(null);
+    candleSeriesRef.current?.setData(candlesRef.current);
+    drawStructure();
+    chartRef.current?.timeScale().scrollToRealTime();
+  }, [drawStructure]);
+
+  const startReplay = useCallback(
+    (index: number) => {
+      replayActiveRef.current = true;
+      replayIndexRef.current = index;
+      setReplayActive(true);
+      setPlaying(false);
+      setArming(false);
+      renderReplay();
+      chartRef.current?.timeScale().fitContent();
+    },
+    [renderReplay],
+  );
+
+  // Arming: the next bar click sets the start. Clicking the newest bar is a no-op (nothing to reveal).
+  onBarClickRef.current = (time: number) => {
+    if (!armingRef.current) return;
+    const bars = candlesRef.current;
+    const idx = nearestBarIndex(
+      bars.map((b) => b.time),
+      time,
+    );
+    if (idx < 0) return;
+    if (atEnd(idx, bars.length - 1)) {
+      toast("Nothing to replay — that's the latest bar");
+      setArming(false);
+      return;
+    }
+    startReplay(idx);
+  };
+
+  const onStep = () => {
+    setPlaying(false); // stepping implies paused, and stops the play timer double-advancing
+    const last = candlesRef.current.length - 1;
+    if (atEnd(replayIndexRef.current, last)) return;
+    replayIndexRef.current = stepForward(replayIndexRef.current, last);
+    renderReplay();
+  };
+
+  // Playback: advance the cursor one bar per tick, stopping at the newest loaded bar.
+  useEffect(() => {
+    if (!replayActive || !playing) return;
+    if (atEnd(replayIndexRef.current, candlesRef.current.length - 1)) {
+      setPlaying(false);
+      return;
+    }
+    const id = window.setInterval(() => {
+      const last = candlesRef.current.length - 1;
+      const next = stepForward(replayIndexRef.current, last);
+      replayIndexRef.current = next;
+      renderReplay();
+      // The replay series holds only revealed bars, so its real-time edge IS the cursor:
+      // scroll to it each Play tick so the building bar stays in view. (Step leaves the view
+      // where the user put it.)
+      chartRef.current?.timeScale().scrollToRealTime();
+      if (atEnd(next, last)) setPlaying(false);
+    }, speedToMs(speed));
+    return () => window.clearInterval(id);
+  }, [replayActive, playing, speed, renderReplay]);
+
+  // Esc cancels arming (fullscreen's own Esc is unaffected — this only clears the arm flag).
+  useEffect(() => {
+    if (!arming) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setArming(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [arming]);
 
   const fetchData = useCallback(async (tf: Interval) => {
     try {
@@ -162,8 +355,12 @@ const CandleChart = () => {
       const latest: CandleData[] = res.data.candles ?? [];
       // merge, don't replace: keeps candles already loaded by scrolling back
       const candles = mergeLatest(candlesRef.current, latest) as CandleData[];
-      candleSeriesRef.current?.setData(candles);
       candlesRef.current = candles;
+      // Replay may have started while this poll was in flight: keep candlesRef current (Exit
+      // restores it) but don't overwrite the revealed replay slice. mergeLatest only touches
+      // the forming tail, so replayIndexRef stays valid.
+      if (replayActiveRef.current) return;
+      candleSeriesRef.current?.setData(candles);
       drawStructure();
       if (firstLoadRef.current && candles.length > 0) {
         chartRef.current?.timeScale().fitContent();
@@ -180,6 +377,7 @@ const CandleChart = () => {
   const loadOlder = useCallback(async () => {
     const tf = intervalRef.current;
     const loaded = candlesRef.current;
+    if (replayActiveRef.current) return; // don't re-reveal the full series while replaying
     if (loadingOlderRef.current || historyDoneRef.current || !loaded.length) return;
     if (loaded.length >= MAX_BARS) {
       historyDoneRef.current = true;
@@ -193,6 +391,10 @@ const CandleChart = () => {
         fetchPolicy: "no-cache",
       });
       if (tf !== intervalRef.current) return;
+      // Replay started while this scroll-back was in flight: don't prepend history over the
+      // reveal, and prepending would shift replayIndexRef off its bar. Discard the page; the
+      // range subscription refetches it after Exit (loadingOlderRef resets in finally).
+      if (replayActiveRef.current) return;
       const { candles, added } = prependOlder(candlesRef.current, res.data.candles ?? []);
       if (added === 0) {
         historyDoneRef.current = true; // start of the available history
@@ -218,19 +420,20 @@ const CandleChart = () => {
   useEffect(() => {
     if (!chartContainerRef.current) return;
 
+    const pal = palRef.current;
     const chart = createChart(chartContainerRef.current, {
       width: chartContainerRef.current.clientWidth,
       height: chartContainerRef.current.clientHeight,
       layout: {
-        background: { color: CHART_STYLE.bg },
-        textColor: CHART_STYLE.text,
+        background: { color: pal.bg },
+        textColor: pal.text,
       },
       grid: {
         vertLines: { visible: false },
         horzLines: { visible: false },
       },
-      rightPriceScale: { borderColor: CHART_STYLE.scaleBorder },
-      timeScale: { borderColor: CHART_STYLE.scaleBorder, timeVisible: true, secondsVisible: true },
+      rightPriceScale: { borderColor: pal.scaleBorder },
+      timeScale: { borderColor: pal.scaleBorder, timeVisible: true, secondsVisible: true },
     });
     chart.applyOptions({
       rightPriceScale: { scaleMargins: { top: 0.1, bottom: 0.1 } },
@@ -240,30 +443,33 @@ const CandleChart = () => {
 
     candleSeriesRef.current = chart.addSeries(CandlestickSeries, {
       priceFormat: { type: "price", precision: 2, minMove: 0.01 },
-      upColor: CHART_STYLE.up,
-      downColor: CHART_STYLE.down,
+      upColor: pal.up,
+      downColor: pal.down,
       borderVisible: true,
-      borderUpColor: CHART_STYLE.down,
-      borderDownColor: CHART_STYLE.down,
-      wickUpColor: CHART_STYLE.down,
-      wickDownColor: CHART_STYLE.down,
+      borderUpColor: pal.down,
+      borderDownColor: pal.down,
+      wickUpColor: pal.down,
+      wickDownColor: pal.down,
     });
 
     zigzagSeriesRef.current = chart.addSeries(LineSeries, {
-      color: CHART_STYLE.zigzag,
+      color: pal.zigzag,
       lineWidth: 2,
       priceLineVisible: false,
       lastValueVisible: false,
       crosshairMarkerVisible: false,
     });
     trendSeriesRef.current = chart.addSeries(LineSeries, {
-      color: CHART_STYLE.trend,
+      color: pal.trend,
       lineWidth: 3,
       priceLineVisible: false,
       lastValueVisible: false,
       crosshairMarkerVisible: false,
     });
     markersRef.current = createSeriesMarkers(candleSeriesRef.current, []);
+
+    replayCursorRef.current = new ReplayCursor();
+    candleSeriesRef.current.attachPrimitive(replayCursorRef.current);
 
     // Legend overlay — uses CSS custom properties so it tracks theme changes automatically
     const legend = document.createElement("div");
@@ -274,17 +480,23 @@ const CandleChart = () => {
     legend.style.fontSize = "12px";
     legend.style.fontWeight = "500";
     legend.style.lineHeight = "20px";
-    legend.style.color = CHART_STYLE.text;
-    legend.style.backgroundColor = "rgba(255,255,255,0.72)";
+    legend.style.color = pal.text;
+    legend.style.backgroundColor = pal.legendBg;
     legend.style.padding = "8px 10px";
     legend.style.borderRadius = "6px";
-    legend.style.border = "1px solid rgba(0,0,0,0.12)";
+    legend.style.border = `1px solid ${pal.legendBorder}`;
     legend.style.pointerEvents = "none";
     chartContainerRef.current.appendChild(legend);
     legendRef.current = legend;
 
     chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
       if (range && range.from < LOAD_MORE_AT) loadOlderRef.current();
+    });
+
+    // Bar-replay arming: a click while armed picks the start bar.
+    chart.subscribeClick((param) => {
+      if (param.time == null) return;
+      onBarClickRef.current(Number(param.time));
     });
 
     chart.subscribeCrosshairMove((param) => {
@@ -295,7 +507,7 @@ const CandleChart = () => {
       }
       const { open, high, low, close } = candleData as CandleData;
       const isGreen = close >= open;
-      const color = isGreen ? CHART_STYLE.up : CHART_STYLE.down;
+      const color = isGreen ? palRef.current.up : palRef.current.down;
       legend.innerHTML = `
         <div style="font-weight:600;">${SYMBOL}</div>
         <div>
@@ -322,8 +534,34 @@ const CandleChart = () => {
       zigzagSeriesRef.current = null;
       trendSeriesRef.current = null;
       markersRef.current = null;
+      replayCursorRef.current = null;
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Recolour the canvas when the app theme changes (the chart is created once, light first)
+  useEffect(() => {
+    const pal = palRef.current;
+    chartRef.current?.applyOptions({
+      layout: { background: { color: pal.bg }, textColor: pal.text },
+      rightPriceScale: { borderColor: pal.scaleBorder },
+      timeScale: { borderColor: pal.scaleBorder },
+    });
+    candleSeriesRef.current?.applyOptions({
+      upColor: pal.up,
+      downColor: pal.down,
+      borderUpColor: pal.down,
+      borderDownColor: pal.down,
+      wickUpColor: pal.down,
+      wickDownColor: pal.down,
+    });
+    const legend = legendRef.current;
+    if (legend) {
+      legend.style.color = pal.text;
+      legend.style.backgroundColor = pal.legendBg;
+      legend.style.border = `1px solid ${pal.legendBorder}`;
+    }
+    drawStructure();
+  }, [resolvedTheme, drawStructure]);
 
   // Redraw the structure overlay when a toggle changes
   useEffect(() => {
@@ -333,6 +571,14 @@ const CandleChart = () => {
   // Refetch + polling whenever interval changes
   useEffect(() => {
     if (!candleSeriesRef.current) return;
+    // Changing interval tears down any active replay and restores live.
+    replayActiveRef.current = false;
+    replayIndexRef.current = 0;
+    armingRef.current = false;
+    setReplayActive(false);
+    setPlaying(false);
+    setArming(false);
+    replayCursorRef.current?.setCursor(null);
     firstLoadRef.current = true;
     intervalRef.current = interval;
     historyDoneRef.current = false;
@@ -340,7 +586,10 @@ const CandleChart = () => {
     candlesRef.current = [];
     drawStructure();
     fetchData(interval);
-    const id = window.setInterval(() => fetchData(interval), POLL_MS);
+    // Live polling pauses while replaying; it resumes on the next tick after Exit.
+    const id = window.setInterval(() => {
+      if (!replayActiveRef.current) fetchData(interval);
+    }, POLL_MS);
     return () => window.clearInterval(id);
   }, [interval, fetchData, drawStructure]);
 
@@ -394,6 +643,28 @@ const CandleChart = () => {
           disabled={zigzagOpt === "Off"}
           title={zigzagOpt === "Off" ? "Turn the zigzag on to draw the HH–LL trend line" : undefined}
         />
+        {!replayActive && (
+          <button
+            type="button"
+            onClick={() => setArming((a) => !a)}
+            aria-pressed={arming}
+            title={arming ? "Click a bar to start (Esc to cancel)" : "Replay from a historical bar"}
+            className="inline-flex items-center gap-1.5 px-3 py-1 text-sm transition-colors"
+            style={
+              arming
+                ? { color: "#fff", borderRadius: "6px", backgroundColor: REPLAY_LINE }
+                : {
+                    color: "var(--tv-text-2)",
+                    borderRadius: "6px",
+                    border: "1px solid var(--tv-border)",
+                    backgroundColor: "var(--tv-surface)",
+                  }
+            }
+          >
+            <Play size={14} aria-hidden />
+            {arming ? "Click a bar…" : "Replay"}
+          </button>
+        )}
         {canFullscreen && (
           <button
             type="button"
@@ -412,12 +683,63 @@ const CandleChart = () => {
           </button>
         )}
       </div>
+      {replayActive && (
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 mb-2">
+          <div className="flex items-center gap-2">
+            <ReplayButton onClick={exitReplay} title="Exit replay (back to live)">
+              <X size={14} aria-hidden /> Exit
+            </ReplayButton>
+            <ReplayButton
+              onClick={() => setPlaying((p) => !p)}
+              disabled={atLiveEdge}
+              title={atLiveEdge ? "At the live edge" : playing ? "Pause" : "Play"}
+            >
+              {playing ? <Pause size={14} aria-hidden /> : <Play size={14} aria-hidden />}
+              {playing ? "Pause" : "Play"}
+            </ReplayButton>
+            <ReplayButton onClick={onStep} disabled={atLiveEdge} title="Step forward one bar">
+              <SkipForward size={14} aria-hidden /> Step
+            </ReplayButton>
+          </div>
+          <ToolbarGroup
+            label="Speed"
+            options={SPEEDS.map((s) => `${s}×`)}
+            value={`${speed}×`}
+            onSelect={(lbl) => setSpeed(Number(lbl.replace("×", "")) as Speed)}
+          />
+        </div>
+      )}
       <div className={isFullscreen ? "relative w-full flex-1 min-h-0" : "relative w-full h-[80vh]"}>
         <div ref={chartContainerRef} className="w-full h-full" />
       </div>
     </div>
   );
 };
+
+function ReplayButton({
+  onClick,
+  title,
+  disabled = false,
+  children,
+}: {
+  onClick: () => void;
+  title: string;
+  disabled?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      disabled={disabled}
+      className="inline-flex items-center gap-1.5 px-3 py-1 text-sm transition-colors bg-[var(--tv-surface)] hover:bg-[var(--tv-surface-2)] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[var(--tv-surface)]"
+      style={{ color: "var(--tv-text-2)", borderRadius: "6px", border: "1px solid var(--tv-border)" }}
+    >
+      {children}
+    </button>
+  );
+}
 
 function ToolbarGroup<T extends string>({
   label,
