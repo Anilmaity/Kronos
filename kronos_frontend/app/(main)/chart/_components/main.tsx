@@ -427,6 +427,7 @@ const CandleChart = () => {
       layout: {
         background: { color: pal.bg },
         textColor: pal.text,
+        attributionLogo: false, // hide the TradingView logo at the chart's bottom-left
       },
       grid: {
         vertLines: { visible: false },
