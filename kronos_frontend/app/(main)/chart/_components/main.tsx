@@ -643,28 +643,6 @@ const CandleChart = () => {
           disabled={zigzagOpt === "Off"}
           title={zigzagOpt === "Off" ? "Turn the zigzag on to draw the HH–LL trend line" : undefined}
         />
-        {!replayActive && (
-          <button
-            type="button"
-            onClick={() => setArming((a) => !a)}
-            aria-pressed={arming}
-            title={arming ? "Click a bar to start (Esc to cancel)" : "Replay from a historical bar"}
-            className="inline-flex items-center gap-1.5 px-3 py-1 text-sm transition-colors"
-            style={
-              arming
-                ? { color: "#fff", borderRadius: "6px", backgroundColor: REPLAY_LINE }
-                : {
-                    color: "var(--tv-text-2)",
-                    borderRadius: "6px",
-                    border: "1px solid var(--tv-border)",
-                    backgroundColor: "var(--tv-surface)",
-                  }
-            }
-          >
-            <Play size={14} aria-hidden />
-            {arming ? "Click a bar…" : "Replay"}
-          </button>
-        )}
         {canFullscreen && (
           <button
             type="button"
@@ -683,34 +661,68 @@ const CandleChart = () => {
           </button>
         )}
       </div>
-      {replayActive && (
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 mb-2">
-          <div className="flex items-center gap-2">
-            <ReplayButton onClick={exitReplay} title="Exit replay (back to live)">
-              <X size={14} aria-hidden /> Exit
-            </ReplayButton>
-            <ReplayButton
-              onClick={() => setPlaying((p) => !p)}
-              disabled={atLiveEdge}
-              title={atLiveEdge ? "At the live edge" : playing ? "Pause" : "Play"}
-            >
-              {playing ? <Pause size={14} aria-hidden /> : <Play size={14} aria-hidden />}
-              {playing ? "Pause" : "Play"}
-            </ReplayButton>
-            <ReplayButton onClick={onStep} disabled={atLiveEdge} title="Step forward one bar">
-              <SkipForward size={14} aria-hidden /> Step
-            </ReplayButton>
-          </div>
-          <ToolbarGroup
-            label="Speed"
-            options={SPEEDS.map((s) => `${s}×`)}
-            value={`${speed}×`}
-            onSelect={(lbl) => setSpeed(Number(lbl.replace("×", "")) as Speed)}
-          />
-        </div>
-      )}
       <div className={isFullscreen ? "relative w-full flex-1 min-h-0" : "relative w-full h-[80vh]"}>
         <div ref={chartContainerRef} className="w-full h-full" />
+        {/* Replay controls float at the bottom-centre of the chart, for easy reach (TradingView-style) */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-8 flex justify-center z-[2]">
+          <div
+            className="pointer-events-auto flex flex-wrap items-center justify-center gap-x-4 gap-y-2 px-3 py-1.5"
+            style={{
+              backgroundColor: "var(--tv-surface)",
+              border: "1px solid var(--tv-border)",
+              borderRadius: "8px",
+              boxShadow: "0 2px 10px rgba(0,0,0,0.22)",
+            }}
+          >
+            {!replayActive ? (
+              <button
+                type="button"
+                onClick={() => setArming((a) => !a)}
+                aria-pressed={arming}
+                title={arming ? "Click a bar to start (Esc to cancel)" : "Replay from a historical bar"}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-sm transition-colors"
+                style={
+                  arming
+                    ? { color: "#fff", borderRadius: "6px", backgroundColor: REPLAY_LINE }
+                    : {
+                        color: "var(--tv-text-2)",
+                        borderRadius: "6px",
+                        border: "1px solid var(--tv-border)",
+                        backgroundColor: "var(--tv-surface-2)",
+                      }
+                }
+              >
+                <Play size={14} aria-hidden />
+                {arming ? "Click a bar…" : "Replay"}
+              </button>
+            ) : (
+              <>
+                <div className="flex items-center gap-2">
+                  <ReplayButton onClick={exitReplay} title="Exit replay (back to live)">
+                    <X size={14} aria-hidden /> Exit
+                  </ReplayButton>
+                  <ReplayButton
+                    onClick={() => setPlaying((p) => !p)}
+                    disabled={atLiveEdge}
+                    title={atLiveEdge ? "At the live edge" : playing ? "Pause" : "Play"}
+                  >
+                    {playing ? <Pause size={14} aria-hidden /> : <Play size={14} aria-hidden />}
+                    {playing ? "Pause" : "Play"}
+                  </ReplayButton>
+                  <ReplayButton onClick={onStep} disabled={atLiveEdge} title="Step forward one bar">
+                    <SkipForward size={14} aria-hidden /> Step
+                  </ReplayButton>
+                </div>
+                <ToolbarGroup
+                  label="Speed"
+                  options={SPEEDS.map((s) => `${s}×`)}
+                  value={`${speed}×`}
+                  onSelect={(lbl) => setSpeed(Number(lbl.replace("×", "")) as Speed)}
+                />
+              </>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );
